@@ -5,6 +5,7 @@ import html
 import json
 import re
 import time
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -26,6 +27,9 @@ IMAGE_URL = "https://quicksearch.dla.mil/ImageRedirector.aspx?token={token}"
 OFFICIAL_SOURCE_HOSTS = frozenset({"quicksearch.dla.mil"})
 # A downloaded PDF can never exceed what the isolated parser accepts.
 MAX_SOURCE_DOWNLOAD_BYTES = DEFAULT_LIMITS.source_bytes
+# DLA answers a document it cannot locate with a small generated PDF saying so, not an HTTP error.
+DLA_UNAVAILABLE_MARKER = b"Unable to provide document"
+DLA_PLACEHOLDER_MAX_BYTES = 64 * 1024
 MAX_SOURCE_PAGE_BYTES = 32 * 1024 * 1024
 _USER_AGENT = "Mozilla/5.0 (compatible; StandardsForge/0.1; official-public-document-acquisition)"
 _TOKEN = re.compile(r"ImageRedirector\.aspx\?token=(\d+\.\d+)", re.IGNORECASE)
@@ -546,6 +550,23 @@ def _checkpoint(path: Path, manifest: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def _is_dla_unavailable_placeholder(path: Path) -> bool:
+    """True for DLA's generated "Unable to provide document" PDF, which passes a %PDF- signature check."""
+    if path.stat().st_size > DLA_PLACEHOLDER_MAX_BYTES:
+        return False
+    data = path.read_bytes()
+    if DLA_UNAVAILABLE_MARKER in data:
+        return True
+    for match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.S):
+        try:
+            text = zlib.decompressobj().decompress(match.group(1), DLA_PLACEHOLDER_MAX_BYTES)
+        except zlib.error:
+            continue
+        if DLA_UNAVAILABLE_MARKER in text:
+            return True
+    return False
+
+
 def _download_component(
     client: _HttpClient,
     component: dict[str, Any],
@@ -583,6 +604,11 @@ def _download_component(
         with temporary.open("rb") as stream:
             signature = stream.read(5)
         require(signature == b"%PDF-", "source_not_public_pdf", "The DLA image endpoint did not return a public PDF.")
+        require(
+            not _is_dla_unavailable_placeholder(temporary),
+            "source_unavailable",
+            "DLA returned its 'Unable to provide document' placeholder instead of the official PDF.",
+        )
         temporary.replace(target)
     except Exception:
         temporary.unlink(missing_ok=True)
@@ -603,7 +629,7 @@ def _restore_download(component: dict[str, Any], prior: dict[str, Any] | None, o
         while chunk := stream.read(1024 * 1024):
             hasher.update(chunk)
     digest = hasher.hexdigest()
-    if digest != prior.get("sha256"):
+    if digest != prior.get("sha256") or _is_dla_unavailable_placeholder(path):
         return False
     component["sha256"] = digest
     component["byte_length"] = prior["byte_length"]

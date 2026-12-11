@@ -9,6 +9,7 @@ import sys
 import tempfile
 import tracemalloc
 import unittest
+import zlib
 import zipfile
 from email.message import Message
 from pathlib import Path
@@ -477,6 +478,29 @@ class AcquisitionHardeningTests(unittest.TestCase):
         self.assertEqual(("downloaded", _sha256(payload), len(payload)),
                          (component["acquisition_status"], component["sha256"], component["byte_length"]))
         self.assertEqual(acquisition.MAX_SOURCE_DOWNLOAD_BYTES, 256 * 1024 * 1024)
+
+    def test_dla_unavailable_placeholder_is_a_failed_download_and_never_restored(self) -> None:
+        # DLA answers a document it cannot locate with a small generated PDF (seen 2026-12-11 for
+        # MIL-PRF-83446/11C Amendment 2); its text sits in a Flate stream, so a signature check passes it.
+        content = zlib.compress(b"BT /F1 9 Tf (Unable to provide document due to the following: Requested document could not be located.) Tj ET")
+        placeholder = (b"%PDF-1.4\n3 0 obj\n<</Length " + str(len(content)).encode() + b"/Filter/FlateDecode>>stream\n"
+                       + content + b"\nendstream\nendobj\n%%EOF\n")
+        self.client._opener = _FakeOpener(_FakeResponse("https://quicksearch.dla.mil/doc.pdf", placeholder))
+        with self.assertRaises(StandardsForgeError) as caught:
+            acquisition._download_component(self.client, dict(self.component), self.root, "detail")
+        self.assertEqual("source_unavailable", caught.exception.code)
+        self.assertEqual([], list(self.root.rglob("*.pdf*")))
+
+        stored = self.root / self.component["local_path"]
+        stored.parent.mkdir(parents=True, exist_ok=True)
+        stored.write_bytes(placeholder)
+        prior = {"acquisition_status": "downloaded", "byte_length": len(placeholder), "sha256": _sha256(placeholder)}
+        self.assertFalse(acquisition._restore_download(dict(self.component), prior, self.root))
+
+        real = b"%PDF-1.4\n" + b"x" * 200
+        stored.write_bytes(real)
+        prior = {"acquisition_status": "downloaded", "byte_length": len(real), "sha256": _sha256(real)}
+        self.assertTrue(acquisition._restore_download(dict(self.component), prior, self.root))
 
     def test_html_pages_are_bounded(self) -> None:
         self.client._opener = _FakeOpener(_FakeResponse(acquisition.QUICK_SEARCH_URL, b"<html>" + b"x" * 100))
