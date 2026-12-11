@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-from .acquisition import acquire_active_mil_stds, verify_mil_std_acquisition
+from .acquisition import DOCUMENT_CLASSES, acquire_active_mil_stds, resolve_document_class, verify_mil_std_acquisition
 from .compiler import compile_pdf_to_pack
 from .corpus_compiler import compile_mil_std_corpus, install_compiled_corpus, write_corpus_policy
 from .coverage_ledger import apply_dispositions, page_ledger, write_artifact, link_semantic_evidence
@@ -228,13 +228,19 @@ def _parser() -> argparse.ArgumentParser:
 
     acquire = commands.add_parser(
         "acquire-mil-std",
-        help="Administrative: inventory and download every current publicly exposed active MIL-STD from DLA",
+        help="Administrative: inventory and download every current publicly exposed active MIL-STD, MIL-DTL or MIL-PRF from DLA",
     )
-    acquire.add_argument("--output-root", default=".standardsforge/sources/dla/mil-std")
+    acquire.add_argument("--output-root", help="Defaults to .standardsforge/sources/dla/<class>")
     acquire.add_argument("--manifest")
     acquire.add_argument("--inventory-only", action="store_true")
     acquire.add_argument("--reuse-inventory", action="store_true")
     acquire.add_argument("--delay-seconds", type=float, default=0.2)
+    acquire.add_argument(
+        "--document-class",
+        default="MIL-STD",
+        choices=sorted(DOCUMENT_CLASSES),
+        help="DLA class to acquire; the output root default follows the class",
+    )
 
     verify_acquisition = commands.add_parser(
         "verify-mil-std-acquisition",
@@ -448,13 +454,15 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "compile-derived-outline":
         return compile_derived_outline_pack(args.source_pack, args.output_directory)
     if args.command == "acquire-mil-std":
+        selected_class = resolve_document_class(args.document_class)
         return acquire_active_mil_stds(
-            args.output_root,
+            args.output_root or f".standardsforge/sources/dla/{selected_class.slug}",
             manifest_path=args.manifest,
             inventory_only=args.inventory_only,
             reuse_inventory=args.reuse_inventory,
             delay_seconds=args.delay_seconds,
             progress=lambda message: print(message, file=sys.stderr, flush=True),
+            document_class=selected_class,
         )
     if args.command == "verify-mil-std-acquisition":
         return verify_mil_std_acquisition(args.manifest, args.output_root)

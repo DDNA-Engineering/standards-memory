@@ -175,6 +175,20 @@ class CorpusCompilerTests(unittest.TestCase):
                 with self.assertRaises(StandardsForgeError):
                     apply_dispositions(pack, bad)
 
+    def test_a_record_dla_lists_without_history_is_counted_not_compiled(self) -> None:
+        empty = {key: value for key, value in self.manifest["records"][1].items() if key != "current_components"}
+        self.manifest["records"].append({**empty, "ident_number": "103", "document_id": "MIL-STD-NOHISTORY", "current_components": []})
+        self.manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        summary = compile_mil_std_corpus(self.manifest_path, self.sources, self.root / "no-history")
+        self.assertEqual("complete", summary["status"])
+        self.assertEqual(1, summary["compiled_record_count"])
+        self.assertEqual(1, summary["no_public_history_record_count"])
+
+        self.manifest["records"][-1]["discovery_error"] = "dla_detail_unavailable"
+        self.manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        with self.assertRaises(StandardsForgeError):
+            compile_mil_std_corpus(self.manifest_path, self.sources, self.root / "discovery-failed")
+
     def test_compiles_resumes_installs_and_retrieves_mixed_composition(self) -> None:
         output = self.root / "compiled-corpus"
         real_corpus_replace = corpus_compiler_module.os.replace
