@@ -36,7 +36,8 @@ from build_prepared_distribution import (  # noqa: E402
 
 
 VOLUME_LIMIT_BYTES = int(1.9 * 1024**3)
-RELEASE_URL = "https://github.com/DDNA-Engineering/standards-memory/releases/download/v{version}/{name}"
+# Corpus content is released apart from the runtime package: tag corpus-v<version>.
+RELEASE_URL = "https://github.com/DDNA-Engineering/standards-memory/releases/download/corpus-v{version}/{name}"
 VERSION_RE = re.compile(r"^[0-9A-Za-z.+-]{1,40}$")
 SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 # Room for the central directory, local headers and bundle-manifest.json of a volume.
