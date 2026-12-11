@@ -10,7 +10,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
-from .acquisition import verify_mil_std_acquisition
+from .acquisition import MIL_STD, DlaDocumentClass, document_class_for_catalog, document_class_for_corpus, verify_mil_std_acquisition
 from .compiler import (
     COMPILER_VERSION,
     FONTTOOLS_VERSION,
@@ -94,7 +94,7 @@ def _safe_relative_pdf(value: Any) -> str:
     return path.as_posix()
 
 
-def _load_acquisition_manifest(path: str | Path) -> tuple[dict[str, Any], str]:
+def _load_acquisition_manifest(path: str | Path) -> tuple[dict[str, Any], str, DlaDocumentClass]:
     manifest_path = Path(path)
     require(manifest_path.is_file() and not manifest_path.is_symlink(), "acquisition_manifest_not_found", "The acquisition manifest does not exist.")
     require(
@@ -110,19 +110,21 @@ def _load_acquisition_manifest(path: str | Path) -> tuple[dict[str, Any], str]:
     require(
         isinstance(manifest, dict)
         and manifest.get("schema_version") == "0.1.0"
-        and manifest.get("catalog_id") == "dla-active-mil-std-current"
+        and document_class_for_catalog(manifest.get("catalog_id")) is not None
         and isinstance(manifest.get("records"), list),
         "invalid_acquisition_manifest",
         "The acquisition manifest has an unsupported identity or shape.",
     )
-    return manifest, hashlib.sha256(raw).hexdigest()
+    document_class = document_class_for_catalog(manifest["catalog_id"])
+    assert document_class is not None
+    return manifest, hashlib.sha256(raw).hexdigest(), document_class
 
 
 def _component_descriptor(component: Any, ordinal: int) -> dict[str, Any]:
     require(isinstance(component, dict), "invalid_acquisition_manifest", "A current component must be an object.")
     status = _required_string(component.get("acquisition_status"), "component.acquisition_status")
     require(
-        status in {"downloaded", "restricted_distribution"},
+        status in {"downloaded", "restricted_distribution", "source_unavailable"},
         "invalid_acquisition_manifest",
         "A current component has an unsupported acquisition status.",
         status=status,
@@ -137,7 +139,7 @@ def _component_descriptor(component: Any, ordinal: int) -> dict[str, Any]:
         component.get("distribution_statement"), "component.distribution_statement"
     )
     require(
-        (status == "downloaded" and distribution_statement == "A")
+        (status in {"downloaded", "source_unavailable"} and distribution_statement == "A")
         or (status == "restricted_distribution" and distribution_statement != "A"),
         "invalid_acquisition_manifest",
         "A component acquisition status does not match its distribution statement.",
@@ -196,7 +198,7 @@ def _record_descriptor(record: Any) -> dict[str, Any]:
     }
 
 
-def _composition_identity(record: dict[str, Any]) -> tuple[str, str, str, str]:
+def _composition_identity(record: dict[str, Any], document_class: DlaDocumentClass = MIL_STD) -> tuple[str, str, str, str]:
     identity_payload = {
         "ident_number": record["ident_number"],
         "ordered_current_components": [
@@ -218,9 +220,9 @@ def _composition_identity(record: dict[str, Any]) -> tuple[str, str, str, str]:
         ],
     }
     composition_sha256 = hashlib.sha256(_canonical_json_bytes(identity_payload, compact=True)).hexdigest()
-    family_id = f"dla:mil-std-ident:{record['ident_number']}"
+    family_id = f"dla:{document_class.slug}-ident:{record['ident_number']}"
     edition_id = f"{family_id}:composition:{composition_sha256}"
-    pack_id = f"compiled.dla.mil-std.ident-{record['ident_number']}.{composition_sha256}"
+    pack_id = f"compiled.dla.{document_class.slug}.ident-{record['ident_number']}.{composition_sha256}"
     return family_id, edition_id, pack_id, composition_sha256
 
 
@@ -242,11 +244,13 @@ def _component_key(component: dict[str, Any]) -> str:
     return f"{token.replace('.', '-')}-{component['sha256'][:12]}"
 
 
-def _expected_composition_manifest(record: dict[str, Any], composition_sha256: str) -> dict[str, Any]:
+def _expected_composition_manifest(
+    record: dict[str, Any], composition_sha256: str, document_class: DlaDocumentClass = MIL_STD
+) -> dict[str, Any]:
     unavailable = [component for component in record["components"] if component["acquisition_status"] != "downloaded"]
     return {
         "schema_version": "0.1.0",
-        "selection": "ordered current components recorded by the verified DLA active MIL-STD acquisition manifest",
+        "selection": f"ordered current components recorded by the verified DLA active {document_class.key} acquisition manifest",
         "ident_number": record["ident_number"],
         "document_id": record["document_id"],
         "composition_sha256": composition_sha256,
@@ -383,10 +387,12 @@ def _compile_component(
     }
 
 
-def _compile_record_pack(record: dict[str, Any], source_root: Path, output_directory: Path) -> dict[str, Any]:
+def _compile_record_pack(
+    record: dict[str, Any], source_root: Path, output_directory: Path, document_class: DlaDocumentClass = MIL_STD
+) -> dict[str, Any]:
     downloaded = [component for component in record["components"] if component["acquisition_status"] == "downloaded"]
     require(downloaded, "no_downloaded_components", "A record without downloaded components cannot produce an evidence pack.")
-    family_id, edition_id, pack_id, composition_sha256 = _composition_identity(record)
+    family_id, edition_id, pack_id, composition_sha256 = _composition_identity(record, document_class)
     output = output_directory.resolve()
     require(not output.exists(), "compiler_output_exists", "The compiler output directory already exists.", path=str(output))
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -421,7 +427,7 @@ def _compile_record_pack(record: dict[str, Any], source_root: Path, output_direc
             "rights_path": "rights.json",
             "records_path": "records.json",
             "coverage": {
-                "corpus_scope": "one_dla_active_mil_std_record_ordered_current_component_set",
+                "corpus_scope": document_class.corpus_scope,
                 "edition_composition": edition_coverage,
                 "parsed_source_coverage": f"text_layer_extracted_for_{page_record_count}_of_{page_count}_physical_pages_across_{len(downloaded)}_downloaded_components",
                 "dependency_closure": "not_derived_for_page_records",
@@ -437,7 +443,7 @@ def _compile_record_pack(record: dict[str, Any], source_root: Path, output_direc
             "model_use": "not_used",
             "statement": "DLA distribution statements are preserved as provenance; this pack contains only downloaded public components and does not grant operational access or assert repository redistribution rights.",
         }
-        composition = _expected_composition_manifest(record, composition_sha256)
+        composition = _expected_composition_manifest(record, composition_sha256, document_class)
         report = {
             "schema_version": "0.1.0",
             "compiler": _expected_report_compiler(),
@@ -524,11 +530,11 @@ def _checkpoint(path: Path, index: dict[str, Any]) -> None:
     os.replace(temporary, path)
 
 
-def _load_index(path: Path, manifest_sha256: str) -> dict[str, Any]:
+def _load_index(path: Path, manifest_sha256: str, document_class: DlaDocumentClass = MIL_STD) -> dict[str, Any]:
     if not path.exists():
         return {
             "schema_version": "0.1.0",
-            "corpus_id": "dla-active-mil-std-current-page-text",
+            "corpus_id": document_class.corpus_id,
             "acquisition_manifest_sha256": manifest_sha256,
             "compiler_version": CORPUS_COMPILER_VERSION,
             "entries": [],
@@ -543,7 +549,7 @@ def _load_index(path: Path, manifest_sha256: str) -> dict[str, Any]:
     require(
         isinstance(index, dict)
         and index.get("schema_version") == "0.1.0"
-        and index.get("corpus_id") == "dla-active-mil-std-current-page-text"
+        and index.get("corpus_id") == document_class.corpus_id
         and index.get("compiler_version") == CORPUS_COMPILER_VERSION
         and index.get("acquisition_manifest_sha256") == manifest_sha256
         and isinstance(index.get("entries"), list)
@@ -560,6 +566,7 @@ def _validated_archive_entry(
     expected_pack_id: str,
     expected_edition_id: str,
     expected_composition_sha256: str,
+    document_class: DlaDocumentClass = MIL_STD,
 ) -> dict[str, Any]:
     require(archive_path.is_file() and not archive_path.is_symlink(), "corpus_archive_missing", "A corpus archive is missing.")
     with open_validated_pack(archive_path) as pack:
@@ -567,7 +574,7 @@ def _validated_archive_entry(
         require(pack.manifest["edition_id"] == expected_edition_id, "corpus_archive_mismatch", "A corpus archive has the wrong edition identity.")
         composition = json.loads((pack.root / "component-manifest.json").read_text(encoding="utf-8"))
         require(
-            composition == _expected_composition_manifest(record, expected_composition_sha256),
+            composition == _expected_composition_manifest(record, expected_composition_sha256, document_class),
             "corpus_archive_mismatch",
             "A corpus archive does not match the complete ordered component composition.",
         )
@@ -708,7 +715,7 @@ def compile_mil_std_corpus(
 
     require(type(compresslevel) is int and 1 <= compresslevel <= 9, "invalid_compression_level", "ZIP compression level must be 1 through 9.")
     verification = verify_mil_std_acquisition(manifest_path, source_root)
-    manifest, manifest_sha256 = _load_acquisition_manifest(manifest_path)
+    manifest, manifest_sha256, document_class = _load_acquisition_manifest(manifest_path)
     source = Path(source_root).resolve()
     destination = Path(output_root).resolve()
     require(
@@ -720,10 +727,16 @@ def compile_mil_std_corpus(
     packs_root = destination / "packs"
     packs_root.mkdir(parents=True, exist_ok=True)
     index_path = destination / "corpus.json"
-    index = _load_index(index_path, manifest_sha256)
+    index = _load_index(index_path, manifest_sha256, document_class)
     emit = progress or (lambda _: None)
 
-    records = [_record_descriptor(record) for record in manifest["records"]]
+    # DLA lists some active records with no revision history at all (MIL-DTL-32119): nothing public exists
+    # to compile. They are counted, not compiled; a record whose discovery failed still stops the compile.
+    without_history = [
+        record for record in manifest["records"]
+        if isinstance(record, dict) and record.get("current_components") == [] and not record.get("discovery_error")
+    ]
+    records = [_record_descriptor(record) for record in manifest["records"] if not any(record is item for item in without_history)]
     ident_numbers = [record["ident_number"] for record in records]
     require(len(ident_numbers) == len(set(ident_numbers)), "invalid_acquisition_manifest", "DLA record identities must be unique.")
     records.sort(key=lambda item: int(item["ident_number"]))
@@ -737,7 +750,7 @@ def compile_mil_std_corpus(
     }
 
     for position, record in enumerate(compilable, start=1):
-        family_id, edition_id, pack_id, composition_sha256 = _composition_identity(record)
+        family_id, edition_id, pack_id, composition_sha256 = _composition_identity(record, document_class)
         del family_id
         archive_path = packs_root / f"{record['ident_number']}-{composition_sha256[:16]}.zip"
         prior = existing_entries.get(record["ident_number"])
@@ -752,11 +765,11 @@ def compile_mil_std_corpus(
                     "A checkpoint entry does not match the current DLA composition.",
                 )
             if archive_path.exists():
-                entry = _validated_archive_entry(archive_path, record, pack_id, edition_id, composition_sha256)
+                entry = _validated_archive_entry(archive_path, record, pack_id, edition_id, composition_sha256, document_class)
             else:
                 with tempfile.TemporaryDirectory(prefix="standardsforge-record-pack-", dir=destination) as temporary:
                     pack_directory = Path(temporary) / "pack"
-                    compiled = _compile_record_pack(record, source, pack_directory)
+                    compiled = _compile_record_pack(record, source, pack_directory, document_class)
                     archived = write_pack_archive(pack_directory, archive_path, compresslevel=compresslevel)
                     entry = {
                         **compiled,
@@ -798,6 +811,7 @@ def compile_mil_std_corpus(
             "compiled_record_count": len(index["entries"]),
             "failed_record_count": len(index["failures"]),
             "restricted_only_record_count": len(records) - len(compilable),
+            **({"no_public_history_record_count": len(without_history)} if without_history else {}),
             "verified_pdf_count": verification["verified_pdf_count"],
             "compiled_component_count": sum(entry["downloaded_component_count"] for entry in index["entries"]),
             "physical_pages": sum(entry["physical_pages"] for entry in index["entries"]),
@@ -836,7 +850,7 @@ def _load_complete_corpus_index(path: str | Path) -> tuple[Path, dict[str, Any]]
     require(
         isinstance(index, dict)
         and index.get("schema_version") == "0.1.0"
-        and index.get("corpus_id") == "dla-active-mil-std-current-page-text"
+        and document_class_for_corpus(index.get("corpus_id")) is not None
         and index.get("compiler_version") in _supported_corpus_install_versions()
         and isinstance(index.get("entries"), list)
         and isinstance(index.get("failures"), list)
@@ -872,7 +886,7 @@ def write_corpus_policy(index_path: str | Path, output_path: str | Path, princip
     destination.parent.mkdir(parents=True, exist_ok=True)
     policy = {
         "policy_version": "0.1.0",
-        "policy_id": f"dla-active-mil-std-current-{index['acquisition_manifest_sha256'][:16]}",
+        "policy_id": f"{document_class_for_corpus(index['corpus_id']).catalog_id}-{index['acquisition_manifest_sha256'][:16]}",
         "principal_id": principal,
         "allow_admin_install": True,
         "allow_serve": True,
