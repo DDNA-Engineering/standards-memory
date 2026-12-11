@@ -753,6 +753,15 @@ def acquire_active_mil_stds(
                     # DLA saying it cannot locate a document is a final answer, like a restricted one;
                     # any other failure stays "failed" and keeps the collection from verifying.
                     component["acquisition_status"] = "source_unavailable" if exc.code == "source_unavailable" else "failed"
+                    stored = root / component["local_path"]
+                    if (
+                        exc.code == "source_unavailable"
+                        and stored.resolve().is_relative_to(root.resolve())
+                        and stored.is_file()
+                        and _is_dla_unavailable_placeholder(stored)
+                    ):
+                        # A placeholder kept by an earlier run is not the document; remove it so the folder closes.
+                        stored.unlink()
                     component["error"] = exc.code
                     component["sha256"] = None
                     component["byte_length"] = None

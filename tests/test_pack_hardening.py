@@ -503,6 +503,41 @@ class AcquisitionHardeningTests(unittest.TestCase):
         prior = {"acquisition_status": "downloaded", "byte_length": len(real), "sha256": _sha256(real)}
         self.assertTrue(acquisition._restore_download(dict(self.component), prior, self.root))
 
+    def test_a_rerun_settles_a_stored_placeholder_as_source_unavailable_and_the_folder_closes(self) -> None:
+        # The 2026-12-11 MIL-PRF run: the first pass stored DLA's placeholder as downloaded, the next marked it
+        # failed, and DLA still could not locate the document.
+        output = self.root / "mil-prf"
+        stored = output / "33787" / "amendment-2.pdf"
+        stored.parent.mkdir(parents=True)
+        content = zlib.compress(b"(Unable to provide document due to the following: Requested document could not be located.) Tj")
+        stored.write_bytes(b"%PDF-1.4" + bytes([10]) + b"stream" + bytes([10]) + content + bytes([10]) + b"endstream" + bytes([10]))
+        component = {
+            "acquisition_status": "failed", "error": "source_unavailable", "description": "Revision C Amendment 2",
+            "distribution_statement": "A", "document_date": "2024-05-28", "token": "5788996.33787",
+            "local_path": "33787/amendment-2.pdf", "source_url": acquisition.IMAGE_URL.format(token="5788996.33787"),
+            "declared_bytes": 475341, "page_count": 6, "sha256": None, "byte_length": 1431,
+        }
+        record = {"ident_number": "33787", "document_id": "MIL-PRF-83446/11C(2)", "discovery_error": None,
+                  "detail_url": "https://quicksearch.dla.mil/qsDocDetails.aspx?ident_number=33787",
+                  "current_components": [component]}
+        manifest_path = output / "manifest.json"
+        manifest_path.write_text(json.dumps({"catalog_id": acquisition.MIL_PRF.catalog_id, "source_data_updated": "2026-12-09",
+                                             "records": [record]}), encoding="utf-8")
+
+        def dla_cannot_locate(*_args, **_kwargs):
+            raise StandardsForgeError("source_unavailable", "DLA returned its placeholder.")
+
+        with (
+            patch.object(acquisition, "_download_component", side_effect=dla_cannot_locate),
+            patch.object(socket, "socket", side_effect=AssertionError("network access attempted")),
+        ):
+            summary = acquisition.acquire_active_mil_stds(output, manifest_path=manifest_path, reuse_inventory=True,
+                                                          delay_seconds=0, document_class=acquisition.MIL_PRF)
+        self.assertEqual((0, 1), (summary["failed_count"], summary["source_unavailable_count"]))
+        self.assertFalse(stored.exists())
+        verified = acquisition.verify_mil_std_acquisition(manifest_path, output)
+        self.assertEqual(1, verified["source_unavailable_component_count"])
+
     def test_html_pages_are_bounded(self) -> None:
         self.client._opener = _FakeOpener(_FakeResponse(acquisition.QUICK_SEARCH_URL, b"<html>" + b"x" * 100))
         with patch.object(acquisition, "MAX_SOURCE_PAGE_BYTES", 50), self.assertRaises(StandardsForgeError) as caught:
