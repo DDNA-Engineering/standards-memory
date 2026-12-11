@@ -6,6 +6,7 @@ import socket
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -188,6 +189,39 @@ class CorpusCompilerTests(unittest.TestCase):
         self.manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
         with self.assertRaises(StandardsForgeError):
             compile_mil_std_corpus(self.manifest_path, self.sources, self.root / "discovery-failed")
+
+    def test_a_component_dla_cannot_locate_is_named_and_the_record_still_compiles(self) -> None:
+        # DLA answered MIL-PRF-83446/11C Amendment 2 with "Requested document could not be located" (2026-12-11).
+        self.manifest["records"][0]["current_components"].append(
+            {
+                "acquisition_status": "source_unavailable",
+                "description": "Revision A Amendment 2",
+                "distribution_statement": "A",
+                "document_date": "2026-03-01",
+                "token": "1004.101",
+                "error": "source_unavailable",
+                "sha256": None,
+                "byte_length": None,
+            }
+        )
+        self.manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        output = self.root / "source-unavailable"
+        summary = compile_mil_std_corpus(self.manifest_path, self.sources, output)
+        self.assertEqual("complete", summary["status"])
+        self.assertEqual(1, summary["compiled_record_count"])
+        index = json.loads((output / "corpus.json").read_text(encoding="utf-8"))
+        [entry] = [entry for entry in index["entries"] if entry.get("ident_number") == "101"]
+        self.assertFalse(entry["edition_composition_complete"])
+        self.assertEqual(2, entry["unavailable_component_count"])
+        with zipfile.ZipFile(output / entry["archive_path"]) as pack:
+            name = next(item for item in pack.namelist() if item.endswith("component-manifest.json"))
+            components = json.loads(pack.read(name))["components"]
+        self.assertIn(("1004.101", "source_unavailable"), [(item["token"], item["acquisition_status"]) for item in components])
+
+        self.manifest["records"][0]["current_components"][-1]["acquisition_status"] = "failed"
+        self.manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        with self.assertRaises(StandardsForgeError):
+            compile_mil_std_corpus(self.manifest_path, self.sources, self.root / "transient-failure")
 
     def test_compiles_resumes_installs_and_retrieves_mixed_composition(self) -> None:
         output = self.root / "compiled-corpus"

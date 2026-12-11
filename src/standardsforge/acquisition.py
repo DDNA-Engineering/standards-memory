@@ -629,7 +629,11 @@ def _restore_download(component: dict[str, Any], prior: dict[str, Any] | None, o
         while chunk := stream.read(1024 * 1024):
             hasher.update(chunk)
     digest = hasher.hexdigest()
-    if digest != prior.get("sha256") or _is_dla_unavailable_placeholder(path):
+    if _is_dla_unavailable_placeholder(path):
+        # Stored by a run before placeholders were recognised; it is not the document.
+        path.unlink()
+        return False
+    if digest != prior.get("sha256"):
         return False
     component["sha256"] = digest
     component["byte_length"] = prior["byte_length"]
@@ -643,6 +647,7 @@ def _summarize(manifest: dict[str, Any]) -> dict[str, Any]:
     failed = [item for item in components if item["acquisition_status"] == "failed"]
     restricted = [item for item in components if item["acquisition_status"] == "restricted_distribution"]
     unavailable = [item for item in components if item["acquisition_status"] == "not_publicly_exposed"]
+    source_unavailable = [item for item in components if item["acquisition_status"] == "source_unavailable"]
     return {
         "record_count": len(manifest["records"]),
         "current_component_count": len(components),
@@ -652,6 +657,7 @@ def _summarize(manifest: dict[str, Any]) -> dict[str, Any]:
         "failed_count": len(failed),
         "restricted_count": len(restricted),
         "not_publicly_exposed_count": len(unavailable),
+        "source_unavailable_count": len(source_unavailable),
     }
 
 
@@ -744,8 +750,12 @@ def acquire_active_mil_stds(
                 try:
                     _download_component(client, component, root, record["detail_url"])
                 except StandardsForgeError as exc:
-                    component["acquisition_status"] = "failed"
+                    # DLA saying it cannot locate a document is a final answer, like a restricted one;
+                    # any other failure stays "failed" and keeps the collection from verifying.
+                    component["acquisition_status"] = "source_unavailable" if exc.code == "source_unavailable" else "failed"
                     component["error"] = exc.code
+                    component["sha256"] = None
+                    component["byte_length"] = None
             if index % 10 == 0 or index == len(components):
                 emit(f"Acquired {index}/{len(components)} public current components")
             if not restored or index % 10 == 0 or index == len(components):
@@ -777,6 +787,7 @@ def verify_mil_std_acquisition(manifest_path: str | Path, output_root: str | Pat
     verified = 0
     verified_bytes = 0
     restricted = 0
+    source_unavailable = 0
     errors: list[dict[str, Any]] = []
     expected_paths: set[str] = set()
     resolved_root = root.resolve()
@@ -793,6 +804,9 @@ def verify_mil_std_acquisition(manifest_path: str | Path, output_root: str | Pat
                         }
                     )
                 restricted += 1
+                continue
+            if status == "source_unavailable" and distribution_statement == "A":
+                source_unavailable += 1
                 continue
             if status != "downloaded":
                 errors.append({"token": component.get("token"), "error": f"unexpected_status:{status}"})
@@ -846,6 +860,7 @@ def verify_mil_std_acquisition(manifest_path: str | Path, output_root: str | Pat
         "verified_pdf_count": verified,
         "verified_bytes": verified_bytes,
         "restricted_component_count": restricted,
+        "source_unavailable_component_count": source_unavailable,
         "unexpected_pdf_count": 0,
         "verified_dimensions": ["path_containment", "regular_file", "pdf_signature", "byte_length", "sha256", "directory_closure"],
     }

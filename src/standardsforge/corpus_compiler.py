@@ -124,7 +124,7 @@ def _component_descriptor(component: Any, ordinal: int) -> dict[str, Any]:
     require(isinstance(component, dict), "invalid_acquisition_manifest", "A current component must be an object.")
     status = _required_string(component.get("acquisition_status"), "component.acquisition_status")
     require(
-        status in {"downloaded", "restricted_distribution"},
+        status in {"downloaded", "restricted_distribution", "source_unavailable"},
         "invalid_acquisition_manifest",
         "A current component has an unsupported acquisition status.",
         status=status,
@@ -139,7 +139,7 @@ def _component_descriptor(component: Any, ordinal: int) -> dict[str, Any]:
         component.get("distribution_statement"), "component.distribution_statement"
     )
     require(
-        (status == "downloaded" and distribution_statement == "A")
+        (status in {"downloaded", "source_unavailable"} and distribution_statement == "A")
         or (status == "restricted_distribution" and distribution_statement != "A"),
         "invalid_acquisition_manifest",
         "A component acquisition status does not match its distribution statement.",

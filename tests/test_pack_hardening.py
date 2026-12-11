@@ -496,6 +496,7 @@ class AcquisitionHardeningTests(unittest.TestCase):
         stored.write_bytes(placeholder)
         prior = {"acquisition_status": "downloaded", "byte_length": len(placeholder), "sha256": _sha256(placeholder)}
         self.assertFalse(acquisition._restore_download(dict(self.component), prior, self.root))
+        self.assertFalse(stored.exists())
 
         real = b"%PDF-1.4\n" + b"x" * 200
         stored.write_bytes(real)
